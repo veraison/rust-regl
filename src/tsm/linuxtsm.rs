@@ -138,11 +138,15 @@ impl TsmReportBuilder for LinuxTsmReportBuilder {
         let inblob: Vec<u8> = std::mem::take(&mut self.inblob);
         self.write_file("inblob", inblob.as_slice())?;
 
-        Ok(TsmReport {
+        let report = TsmReport {
             outblob: self.read_file("outblob")?,
             auxblob: self.read_file_opt("auxblob")?,
             manifestblob: self.read_file_opt("manifestblob")?,
-        })
+        };
+        // A write from another request between our inblob write and these
+        // reads would make the blobs that request's report.
+        generation_err(self.num_writes, self.generation()?)?;
+        Ok(report)
     }
 }
 

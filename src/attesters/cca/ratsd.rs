@@ -43,6 +43,13 @@ impl CcaRatsdAttester {
             ratsd: RatsdAttester::with_url(url)?,
         })
     }
+
+    /// Set the HTTP timeout for requests to the daemon (default 30 seconds).
+    pub fn with_timeout(self, timeout: std::time::Duration) -> Self {
+        Self {
+            ratsd: self.ratsd.with_timeout(timeout),
+        }
+    }
 }
 
 impl Attester for CcaRatsdAttester {
@@ -57,7 +64,7 @@ impl Attester for CcaRatsdAttester {
             )));
         }
         let token = self.ratsd.get_evidence(challenge)?;
-        Ok(extract_cca_token(&token)?)
+        Ok(extract_cca_token(&token, challenge)?)
     }
 }
 
@@ -65,9 +72,14 @@ impl Attester for CcaRatsdAttester {
 // CCA evidence extraction
 // ---------------------------------------------------------------------------
 
-fn extract_cca_token(token: &[u8]) -> Result<Vec<u8>, RatsdError> {
+fn extract_cca_token(token: &[u8], challenge: &[u8]) -> Result<Vec<u8>, RatsdError> {
     let ratsd_token =
         RatsdToken::from_slice(token).map_err(|e| RatsdError::ResponseParse(e.to_string()))?;
+    // RATSD puts the request nonce in its own claims unchanged. The CCA
+    // token's realm challenge is left to the verifier.
+    if ratsd_token.ratsd_claims.eat_nonce != challenge {
+        return Err(RatsdError::NonceMismatch);
+    }
     find_cca_outblob(&ratsd_token.collection)
 }
 
@@ -86,12 +98,17 @@ fn find_cca_outblob(collection: &Collection) -> Result<Vec<u8>, RatsdError> {
         let parsed = match media_type.as_str() {
             RATSD_TSM_REPORT_JSON => parse_tsm_report_json(&value),
             RATSD_TSM_REPORT_CBOR => parse_tsm_report_cbor(&value),
-            _ => None,
+            _ => continue,
         };
 
-        let Some((provider, outblob)) = parsed else {
-            continue;
-        };
+        // A damaged report cannot be shown not to be the CCA one, and skipping
+        // it could hand back another report in its place, so fail instead.
+        let (provider, outblob) = parsed.ok_or_else(|| {
+            RatsdError::ResponseParse(format!(
+                "malformed {media_type} at '{}' in the RATSD response",
+                label_text(&meta.key)
+            ))
+        })?;
         if provider != CCA_PROVIDER {
             continue;
         }
@@ -126,7 +143,7 @@ fn label_text(label: &CmwLabel) -> String {
 
 /// Parse a `tsm-report+json` monad value (docs/tsm-report.cddl): a JSON
 /// object with a base64url-encoded `outblob`. Returns `None` if the value
-/// is not a well-formed TSM report, so the caller can skip to the next item.
+/// is not a well-formed TSM report.
 fn parse_tsm_report_json(value: &[u8]) -> Option<(String, Vec<u8>)> {
     let json: JsonValue = serde_json::from_slice(value).ok()?;
     let provider = json.get("provider")?.as_str()?.trim().to_string();
@@ -137,7 +154,7 @@ fn parse_tsm_report_json(value: &[u8]) -> Option<(String, Vec<u8>)> {
 
 /// Parse a `tsm-report+cbor` monad value (docs/tsm-report.cddl): a CBOR map
 /// with a raw byte-string `outblob`. Returns `None` if the value is not a
-/// well-formed TSM report, so the caller can skip to the next item.
+/// well-formed TSM report.
 fn parse_tsm_report_cbor(value: &[u8]) -> Option<(String, Vec<u8>)> {
     let cbor: ciborium::Value = ciborium::from_reader(value).ok()?;
     let map = cbor.as_map()?;
@@ -176,6 +193,9 @@ mod tests {
     // on CCA-specific outblob extraction.
     // -----------------------------------------------------------------------
 
+    /// The challenge the fixture tokens answer.
+    const NONCE: [u8; 64] = [0x5a; 64];
+
     /// Build the CBOR-encoded, tag-601 RATSD claims record (ratsd-token.cddl).
     fn build_claims_cbor(profile: &str) -> Vec<u8> {
         let map = ciborium::Value::Map(vec![
@@ -185,7 +205,7 @@ mod tests {
             ),
             (
                 ciborium::Value::Integer(10.into()),
-                ciborium::Value::Bytes(vec![0u8; 32]),
+                ciborium::Value::Bytes(NONCE.to_vec()),
             ),
             (
                 ciborium::Value::Integer(258.into()),
@@ -310,7 +330,7 @@ mod tests {
         });
 
         let attester = CcaRatsdAttester::with_url(&server.base_url()).unwrap();
-        let result = attester.get_evidence(&[0u8; 64]).unwrap();
+        let result = attester.get_evidence(&NONCE).unwrap();
         assert_eq!(result, outblob);
         mock.assert();
     }
@@ -329,7 +349,7 @@ mod tests {
             RATSD_TSM_REPORT_JSON,
             build_tsm_report_json(CCA_PROVIDER, &outblob),
         );
-        let result = extract_cca_token(&token).unwrap();
+        let result = extract_cca_token(&token, &NONCE).unwrap();
         assert_eq!(result, outblob);
     }
 
@@ -343,7 +363,7 @@ mod tests {
             RATSD_TSM_REPORT_CBOR,
             build_tsm_report_cbor(CCA_PROVIDER, &outblob),
         );
-        let result = extract_cca_token(&token).unwrap();
+        let result = extract_cca_token(&token, &NONCE).unwrap();
         assert_eq!(result, outblob);
     }
 
@@ -356,10 +376,26 @@ mod tests {
         // A malformed RATSD v2 token (invalid COSE_Sign1) must surface as
         // a RatsdError::ResponseParse; the specific RatsdToken parsing
         // failure modes are covered by attesters::ratsd::utils's tests.
-        let err = extract_cca_token(b"not-a-cose-token").unwrap_err();
+        let err = extract_cca_token(b"not-a-cose-token", &NONCE).unwrap_err();
         assert!(
             matches!(err, RatsdError::ResponseParse(_)),
             "expected ResponseParse error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn extract_cca_token_rejects_a_token_for_another_challenge() {
+        // RATSD echoes the request nonce in its claims; a token carrying any
+        // other nonce does not answer this challenge.
+        let token = build_v2_token(
+            RATSD_V2_PROFILE,
+            RATSD_TSM_REPORT_JSON,
+            build_tsm_report_json(CCA_PROVIDER, b"x"),
+        );
+        let err = extract_cca_token(&token, &[1u8; 64]).unwrap_err();
+        assert!(
+            matches!(err, RatsdError::NonceMismatch),
+            "expected NonceMismatch, got {err:?}"
         );
     }
 
@@ -372,7 +408,7 @@ mod tests {
             "application/vnd.veraison.not-tsm+json",
             build_tsm_report_json(CCA_PROVIDER, b"x"),
         );
-        let err = extract_cca_token(&token).unwrap_err();
+        let err = extract_cca_token(&token, &NONCE).unwrap_err();
         assert!(
             matches!(err, RatsdError::Custom(_)),
             "expected Custom error, got {err:?}"
@@ -388,7 +424,7 @@ mod tests {
             RATSD_TSM_REPORT_JSON,
             build_tsm_report_json("some_other_provider", b"x"),
         );
-        let err = extract_cca_token(&token).unwrap_err();
+        let err = extract_cca_token(&token, &NONCE).unwrap_err();
         assert!(
             matches!(err, RatsdError::Custom(_)),
             "expected Custom error, got {err:?}"
@@ -415,7 +451,7 @@ mod tests {
                 ),
             ],
         );
-        let err = extract_cca_token(&token).unwrap_err();
+        let err = extract_cca_token(&token, &NONCE).unwrap_err();
         match err {
             RatsdError::Custom(msg) => {
                 assert!(
@@ -428,6 +464,25 @@ mod tests {
                 );
             }
             other => panic!("expected Custom error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extract_cca_token_reports_a_damaged_tsm_report() {
+        // A value that carries the tsm-report media type but does not parse
+        // is a damaged response, not an absent one.
+        let token = build_v2_token(
+            RATSD_V2_PROFILE,
+            RATSD_TSM_REPORT_JSON,
+            b"not a tsm report".to_vec(),
+        );
+        let err = extract_cca_token(&token, &NONCE).unwrap_err();
+        match err {
+            RatsdError::ResponseParse(msg) => {
+                assert!(msg.contains("malformed"), "unexpected message: {msg}");
+                assert!(msg.contains(RATSD_TSM_REPORT_JSON), "{msg}");
+            }
+            other => panic!("expected ResponseParse error, got {other:?}"),
         }
     }
 }
