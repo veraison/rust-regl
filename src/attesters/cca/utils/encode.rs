@@ -237,6 +237,12 @@ fn validate_platform(p: &PlatformClaims) -> Result<(), CcaError> {
             p.instance_id.len()
         )));
     }
+    if p.instance_id.first() != Some(&UEID_RAND_FIRST_BYTE) {
+        return Err(CcaError::custom(
+            "cca-platform-instance-id: first byte must be 0x01 (UEID RAND) \
+             in the 2023 platform profile",
+        ));
+    }
     validate_sw_components(&p.sw_components)?;
     Ok(())
 }
@@ -1074,6 +1080,19 @@ mod tests {
         let msg = format!("{err}");
         assert!(msg.contains("cca-platform-instance-id"), "{msg}");
         assert!(msg.contains("33"), "{msg}");
+    }
+
+    #[test]
+    fn claims_with_wrong_instance_id_first_byte_are_rejected() {
+        let mut instance_id = [0u8; 33];
+        instance_id[0] = 0x02;
+        let claims = claims_with(|doc| {
+            doc["cca-platform-token"]["cca-platform-instance-id"] = b64(&instance_id).into();
+        });
+        let err = build_token_from(&claims).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("cca-platform-instance-id"), "{msg}");
+        assert!(msg.contains("0x01"), "{msg}");
     }
 
     #[test]

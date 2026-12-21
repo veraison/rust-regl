@@ -63,7 +63,7 @@ where
 
 #[derive(Error, Debug)]
 pub enum CcaError {
-    #[error("TSM error")]
+    #[error("TSM error: {0}")]
     Tsm(#[from] TsmError),
 
     #[error("unsupported TSM provider: {0} (expected arm_cca_guest)")]
@@ -159,6 +159,9 @@ mod tests {
         let err = CcaError::Tsm(TsmError::Unsupported);
         let msg = format!("{err}");
         assert!(msg.contains("TSM error"));
+        // The underlying failure is what tells a caller what went wrong;
+        // dropping it left every TSM failure reading the same.
+        assert!(msg.contains("unsupported"), "unexpected message: {msg}");
     }
 
     // --- configfs-tsm provider validation ---

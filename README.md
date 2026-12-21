@@ -82,7 +82,7 @@ later) is required.
    sudo ./ratsd --config config.yaml
    ```
 
-   RATSD listens on `http://localhost:8895` by default.
+   With the sample `config.yaml`, RATSD listens on `http://localhost:8895`.
 
 > **Note:** RATSD must be running on a machine with TSM hardware support
 > (Arm CCA-capable platform with `/sys/kernel/config/tsm/report`).
@@ -94,6 +94,33 @@ later) is required.
 
 The `cca-tsm` attester talks directly to `/sys/kernel/config/tsm/report` and
 requires root privileges (or write access granted via udev rules).
+
+## RATSD client behaviour
+
+This applies to the `ratsd` and `cca-ratsd` attesters.
+
+- **Timeout.** A request to RATSD times out after 30 seconds. Change it with `with_timeout`:
+
+  ```rust
+  use std::time::Duration;
+
+  let attester = cca::CcaRatsdAttester::with_url("http://localhost:8895")
+      .unwrap()
+      .with_timeout(Duration::from_secs(10));
+  ```
+
+- **Reply size.** A reply larger than 8 MiB is refused.
+- **Nonce.** `cca-ratsd` refuses a token whose `eat_nonce` is not the challenge you sent.
+
+Not supported:
+
+- **A private CA over HTTPS.** HTTPS works with certificates that chain to the built-in web roots. There is
+  no way to add a private certificate authority, and `SSL_CERT_FILE` is ignored.
+- **A path in the base URL.** REGL posts to `/ratsd/chares` on the host and port you give and drops any path
+  in the base URL, so a RATSD served under a path prefix, for example behind a reverse proxy, cannot be
+  reached.
+- **Two CCA reports in one reply.** `cca-ratsd` returns an error instead of choosing between them. Enable
+  one CCA plugin in RATSD.
 
 ## Examples
 

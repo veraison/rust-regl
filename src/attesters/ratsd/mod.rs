@@ -14,6 +14,7 @@ use base64::{Engine, engine::general_purpose};
 use mime::Mime;
 use reqwest::blocking::{Client, Response};
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
+use std::io::Read;
 use std::time::Duration;
 use thiserror::Error;
 use url::Url;
@@ -42,6 +43,8 @@ const CHARES_RESPONSE_CMWCT_PARAM: &str = "cmwct";
 const PROBLEM_JSON: &str = "application/problem+json";
 /// Default HTTP timeout for RATSD requests.
 const TIMEOUT_SECS: u64 = 30;
+/// Upper bound on a RATSD response body, 8 MiB.
+const MAX_RESPONSE_BYTES: usize = 1 << 23;
 
 /// Errors that can arise from the RATSD HTTP transport layer.
 #[derive(Debug, Error)]
@@ -51,6 +54,15 @@ pub enum RatsdError {
 
     #[error("RATSD returned HTTP {status}: {body}")]
     HttpError { status: u16, body: String },
+
+    #[error("invalid RATSD URL: {0}")]
+    InvalidUrl(String),
+
+    #[error("RATSD response exceeds {} bytes", MAX_RESPONSE_BYTES)]
+    ResponseTooLarge,
+
+    #[error("RATSD eat_nonce does not match the challenge")]
+    NonceMismatch,
 
     #[error("failed to parse RATSD response: {0}")]
     ResponseParse(String),
@@ -65,14 +77,23 @@ pub enum RatsdError {
 /// wrap this attester.
 pub struct RatsdAttester {
     url: Url,
+    timeout: Duration,
 }
 
 impl RatsdAttester {
     /// Construct an attester that posts to `url`.
     pub fn with_url(url: &str) -> Result<Self, RatsdError> {
-        let url = Url::parse(url)
-            .map_err(|e| RatsdError::ResponseParse(format!("invalid RATSD URL: {e}")))?;
-        Ok(Self { url })
+        let url = Url::parse(url).map_err(|e| RatsdError::InvalidUrl(e.to_string()))?;
+        Ok(Self {
+            url,
+            timeout: Duration::from_secs(TIMEOUT_SECS),
+        })
+    }
+
+    /// Set the HTTP timeout for requests to the daemon (default 30 seconds).
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 }
 
@@ -80,7 +101,7 @@ impl Attester for RatsdAttester {
     type AttesterError = RatsdError;
 
     fn get_evidence(&self, challenge: &[u8]) -> Result<Vec<u8>, Self::AttesterError> {
-        post_challenge(&self.url, challenge)
+        post_challenge(&self.url, challenge, self.timeout)
     }
 }
 
@@ -90,17 +111,15 @@ impl Attester for RatsdAttester {
 
 /// POST a challenge nonce to the RATSD `/ratsd/chares` endpoint.
 /// Returns the raw response body bytes (a RATSD v2 CBOR token on success).
-fn post_challenge(base_url: &Url, nonce: &[u8]) -> Result<Vec<u8>, RatsdError> {
-    let http = Client::builder()
-        .timeout(Duration::from_secs(TIMEOUT_SECS))
-        .build()?;
+fn post_challenge(base_url: &Url, nonce: &[u8], timeout: Duration) -> Result<Vec<u8>, RatsdError> {
+    let http = Client::builder().timeout(timeout).build()?;
 
     let nonce_b64 = general_purpose::URL_SAFE_NO_PAD.encode(nonce);
     let body = serde_json::json!({ "nonce": nonce_b64 });
 
     let url = base_url
         .join(CHARES_PATH)
-        .map_err(|e| RatsdError::ResponseParse(format!("invalid RATSD URL: {e}")))?;
+        .map_err(|e| RatsdError::InvalidUrl(e.to_string()))?;
 
     let resp = http
         .post(url.clone())
@@ -121,7 +140,7 @@ fn post_challenge(base_url: &Url, nonce: &[u8]) -> Result<Vec<u8>, RatsdError> {
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let resp_bytes = resp.bytes()?.to_vec();
+    let resp_bytes = read_bounded(resp)?;
 
     let content_type: Mime = content_type_header
         .as_deref()
@@ -141,6 +160,19 @@ fn post_challenge(base_url: &Url, nonce: &[u8]) -> Result<Vec<u8>, RatsdError> {
     Ok(resp_bytes)
 }
 
+/// Read the response body, refusing anything longer than [`MAX_RESPONSE_BYTES`].
+fn read_bounded(resp: Response) -> Result<Vec<u8>, RatsdError> {
+    let mut buf = Vec::new();
+    let mut reader = resp.take(MAX_RESPONSE_BYTES as u64 + 1);
+    reader
+        .read_to_end(&mut buf)
+        .map_err(|e| RatsdError::Custom(format!("reading the RATSD response failed: {e}")))?;
+    if buf.len() > MAX_RESPONSE_BYTES {
+        return Err(RatsdError::ResponseTooLarge);
+    }
+    Ok(buf)
+}
+
 /// Convert a non-success RATSD response into a client-facing error carrying
 /// the HTTP status and the response body.
 ///
@@ -149,6 +181,8 @@ fn post_challenge(base_url: &Url, nonce: &[u8]) -> Result<Vec<u8>, RatsdError> {
 /// extracted when present. A malformed or missing Content-Type must not mask
 /// the status - the body is used verbatim unless it is well-formed
 /// problem+json.
+///
+/// The body is read through the same bound as the success path.
 fn report_problem(resp: Response) -> RatsdError {
     let status = resp.status();
     let content_type_header = resp
@@ -156,9 +190,9 @@ fn report_problem(resp: Response) -> RatsdError {
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let resp_bytes = match resp.bytes() {
-        Ok(bytes) => bytes.to_vec(),
-        Err(e) => return RatsdError::RequestFailed(e),
+    let resp_bytes = match read_bounded(resp) {
+        Ok(bytes) => bytes,
+        Err(e) => return e,
     };
 
     let problem_json = content_type_header
@@ -396,7 +430,89 @@ mod tests {
     }
 
     #[test]
+    fn get_evidence_bounds_an_oversized_error_body() {
+        // The success path is bounded; the error path is reachable by the same
+        // untrusted daemon, so an over-size body must be refused instead of
+        // buffered and handed back as an error string.
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(POST).path("/ratsd/chares");
+            then.status(500)
+                .header("Content-Type", "text/plain")
+                .body("x".repeat(MAX_RESPONSE_BYTES + 1));
+        });
+
+        let err = RatsdAttester::with_url(&server.base_url())
+            .unwrap()
+            .get_evidence(&[0u8; 64])
+            .unwrap_err();
+        assert!(
+            matches!(err, RatsdError::ResponseTooLarge),
+            "expected ResponseTooLarge, got {err:?}"
+        );
+    }
+
+    #[test]
     fn with_url_returns_error_on_invalid_url() {
-        assert!(RatsdAttester::with_url("not a url").is_err());
+        // A malformed URL must be reported as a URL problem, not as a
+        // response-parsing failure.
+        assert!(matches!(
+            RatsdAttester::with_url("not a url"),
+            Err(RatsdError::InvalidUrl(_))
+        ));
+    }
+
+    #[test]
+    fn get_evidence_refuses_a_response_over_the_limit() {
+        // A daemon that returns more than the bound must be rejected
+        // before the body is buffered in full.
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(POST).path("/ratsd/chares");
+            then.status(200)
+                .header(
+                    "Content-Type",
+                    "application/cmw+cbor; cmwct=\"tag:github.com,2026:veraison/ratsd/v2\"",
+                )
+                .body(vec![0u8; MAX_RESPONSE_BYTES + 1]);
+        });
+
+        let err = RatsdAttester::with_url(&server.base_url())
+            .unwrap()
+            .get_evidence(&[0u8; 64])
+            .unwrap_err();
+        assert!(
+            matches!(err, RatsdError::ResponseTooLarge),
+            "expected ResponseTooLarge, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn get_evidence_honours_the_configured_timeout() {
+        // A slow daemon must hit the caller's timeout rather than a fixed
+        // one baked into the transport.
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(POST).path("/ratsd/chares");
+            then.status(200)
+                .header(
+                    "Content-Type",
+                    "application/cmw+cbor; cmwct=\"tag:github.com,2026:veraison/ratsd/v2\"",
+                )
+                .delay(Duration::from_secs(2))
+                .body([0xd2, 0x84, 0x40, 0xa0, 0x40, 0x41, 0x00]);
+        });
+
+        let started = std::time::Instant::now();
+        let err = RatsdAttester::with_url(&server.base_url())
+            .unwrap()
+            .with_timeout(Duration::from_millis(200))
+            .get_evidence(&[0u8; 64])
+            .unwrap_err();
+        assert!(matches!(err, RatsdError::RequestFailed(_)), "{err:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the configured timeout was not applied"
+        );
     }
 }
